@@ -2,12 +2,13 @@ import argparse
 import json
 import select
 import socket
+import struct
 import sys
 import time
 
 
 def parse_args():
-    """Parses and validates CLI arguments for the client (-h, -i, -p)."""
+    """Parses and validates CLI arguments for the client (-h, -i, -p, -a)."""
     parser = argparse.ArgumentParser(
         description="Tic-Tac-Toe TCP Game Client"
     )
@@ -28,6 +29,17 @@ def parse_args():
         type=int,
         required=True,
         help="Server port (required; range 1024-65535).",
+    )
+    parser.add_argument(
+        "-a",
+        "--alias",
+        dest="alias",
+        metavar="<player_id>",
+        default=None,
+        help=(
+            "Optional player alias/ID (e.g., player_1, player_2, X, O, "
+            "'Player X') for explicit stateful reconnection."
+        ),
     )
     args = parser.parse_args()
     if not (1024 <= args.port <= 65535):
@@ -75,9 +87,10 @@ def print_final_results(scores, message_text, results_override=None):
 def has_incoming_server_event(sock):
     """
     Uses select() to check if the server already sent an ERROR,
-    GAME_OVER (forfeit win), or TCP FIN while this client was waiting at
-    an input() prompt. Prevents writing to a closed socket so unread
-    server packets are never aborted.
+    GAME_OVER (forfeit win), STATE_UPDATE (disconnect), STATE_RESUME,
+    or TCP FIN while this client was waiting at an input() prompt.
+    Prevents writing to a closed socket so unread server packets are
+    never aborted.
     """
     try:
         readable, _, _ = select.select([sock], [], [], 0)
@@ -106,6 +119,7 @@ def graceful_disconnect(sock, player_id):
         ConnectionAbortedError,
         BrokenPipeError,
         TimeoutError,
+        socket.timeout,
         OSError,
     ):
         pass
@@ -125,7 +139,7 @@ def prompt_and_send_move(sock, player_id, latest_scores):
         ).strip()
 
         # If opponent disconnected while typing our move, skip send_json()
-        # and let the main recv() loop read the server's GAME_OVER message.
+        # and let the main recv() loop read the server's message.
         if has_incoming_server_event(sock):
             return True
 
@@ -171,7 +185,7 @@ def prompt_and_send_move(sock, player_id, latest_scores):
         return True
 
 
-def play_session(server_ip, hostname, port):
+def play_session(server_ip, hostname, port, alias=None):
     """Connects to the resolved server IP and runs one full game session."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     last_phase = None
@@ -182,18 +196,18 @@ def play_session(server_ip, hostname, port):
         sock.connect((server_ip, port))
         local_port = sock.getsockname()[1]
 
-        # Send initial CONNECT message
-        send_json(
-            sock,
-            {
-                "msg_type": "CONNECT",
-                "client_host": hostname,
-                "client_port": local_port,
-            },
-        )
+        # Send initial CONNECT message (includes optional alias for reconnect)
+        connect_payload = {
+            "msg_type": "CONNECT",
+            "client_host": hostname,
+            "client_port": local_port,
+        }
+        if alias:
+            connect_payload["player_alias"] = alias
+        send_json(sock, connect_payload)
 
         recv_buffer = ""
-        player_id = None
+        player_id = alias
         turn = False
 
         while True:
@@ -226,7 +240,7 @@ def play_session(server_ip, hostname, port):
                     )
                 break
 
-            recv_buffer += data.decode("utf-8")
+            recv_buffer += data.decode("utf-8", errors="replace")
 
             # Extract each newline-delimited (\n or \r\n) JSON message
             while "\n" in recv_buffer:
@@ -302,6 +316,34 @@ def play_session(server_ip, hostname, port):
                             return
                         turn = False
 
+                elif msg_type == "STATE_RESUME":
+                    last_phase = "PLAYER_TURN"
+                    player_id = msg.get("assigned_player_id", player_id)
+                    render_board(msg.get("board", []))
+                    if "scores" in msg:
+                        latest_scores = msg.get("scores")
+                    active = msg.get("active_player")
+                    turn = msg.get("turn", active == player_id)
+                    print("\n============= STATE_RESUME RECEIVED =============")
+                    print(
+                        f"[STATE_RESUME] Player ID: {player_id} | "
+                        f"Shape: {msg.get('player_shape', '?')}"
+                    )
+                    print(
+                        f"[SCORES] {latest_scores} | Active Turn: {active}"
+                    )
+                    print(f"[STATUS] {msg.get('message')}")
+                    print("=================================================")
+
+                    if turn:
+                        keep_playing = prompt_and_send_move(
+                            sock, player_id, latest_scores
+                        )
+                        if not keep_playing:
+                            final_results_shown = True
+                            return
+                        turn = False
+
                 elif msg_type == "ERROR":
                     err_text = msg.get("message", "Unknown error")
                     # If opponent declined rematch while in GAME_OVER,
@@ -315,10 +357,12 @@ def play_session(server_ip, hostname, port):
                     if "Returning to lobby" in err_text:
                         return
                     # If active player made an invalid move on their turn,
-                    # re-prompt immediately.
+                    # re-prompt immediately (unless paused for reconnect).
                     if (
                         last_phase == "PLAYER_TURN"
                         and "Wait for your turn" not in err_text
+                        and "paused" not in err_text.lower()
+                        and "disconnected" not in err_text.lower()
                     ):
                         keep_playing = prompt_and_send_move(
                             sock, player_id, latest_scores
@@ -345,8 +389,9 @@ def play_session(server_ip, hostname, port):
                             print_final_results(
                                 latest_scores,
                                 msg.get("message"),
-                                results_override=compute_final_winner(
-                                    latest_scores
+                                results_override=(
+                                    msg.get("results")
+                                    or compute_final_winner(latest_scores)
                                 ),
                             )
                             final_results_shown = True
@@ -398,6 +443,7 @@ def play_session(server_ip, hostname, port):
         ConnectionAbortedError,
         BrokenPipeError,
         TimeoutError,
+        socket.timeout,
     ) as exc:
         if last_phase == "GAME_OVER":
             if not final_results_shown:
@@ -428,7 +474,22 @@ def play_session(server_ip, hostname, port):
             )
             final_results_shown = True
     except KeyboardInterrupt:
+        if last_phase == "PLAYER_TURN":
+            print(
+                "\n[CLIENT] Abrupt disconnect (KeyboardInterrupt -> "
+                "sending TCP RST to trigger ConnectionResetError)..."
+            )
+            try:
+                sock.setsockopt(
+                    socket.SOL_SOCKET,
+                    socket.SO_LINGER,
+                    struct.pack("ii", 1, 0),
+                )
+            except OSError:
+                pass
+            raise
         print("\n[INFO] Disconnecting from current match...")
+        raise
     except ConnectionRefusedError:
         print(
             f"\n[ERROR] Connection refused by {hostname} "
@@ -472,7 +533,9 @@ def main():
             )
             if cmd == "exit":
                 break
-            play_session(server_ip, args.hostname, args.port)
+            play_session(
+                server_ip, args.hostname, args.port, alias=args.alias
+            )
     except KeyboardInterrupt:
         print("\nExiting Tic-Tac-Toe Client.")
 

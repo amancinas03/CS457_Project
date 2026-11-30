@@ -1,5 +1,7 @@
 import argparse
+import copy
 import json
+import logging
 import random
 import socket
 import threading
@@ -9,15 +11,40 @@ import time
 IP_ADDR = "0.0.0.0"
 SERVER_HOSTNAME_LABEL = "server.mancinasponce.edu"
 ROOM_ID = "rm-1"
-TURN_TIMEOUT = 30.0  # 30-second disconnect/forfeit timeout per FSM diagram
+TURN_TIMEOUT = 30.0            # 30-second inactivity timeout per FSM diagram
+RECONNECT_GRACE_PERIOD = 30.0  # 30-second grace period for stateful reconnect
+LOG_FILE = "server_state.log"
+
+# Configure server-side logger (outputs to both console and server_state.log)
+logger = logging.getLogger("TicTacToeServer")
+logger.setLevel(logging.INFO)
+_log_formatter = logging.Formatter(
+    "[%(asctime)s] [%(levelname)s] %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+if not logger.handlers:
+    _file_handler = logging.FileHandler(LOG_FILE, mode="a", encoding="utf-8")
+    _file_handler.setFormatter(_log_formatter)
+    _stream_handler = logging.StreamHandler()
+    _stream_handler.setFormatter(_log_formatter)
+    logger.addHandler(_file_handler)
+    logger.addHandler(_stream_handler)
 
 # Shared resources protected by game_lock
 game_lock = threading.Lock()
-clients = {}          # {"player_1": socket, "player_2": socket}
-client_buffers = {}   # {"player_1": "", "player_2": ""}
+clients = {}           # {"player_1": socket, "player_2": socket}
+client_buffers = {}    # {"player_1": "", "player_2": ""}
 points = {"player_1": 0, "player_2": 0}
-player_shapes = {}    # {"player_1": "X", "player_2": "O"}
+player_shapes = {}     # {"player_1": "X", "player_2": "O"}
 rematch_votes = set()
+
+# Stateful disconnect & reconnect preservation structures
+player_status = {}     # {"player_1": "CONNECTED"|"TEMPORARILY_DISCONNECTED"}
+reconnect_timers = {}  # {"player_1": threading.Timer}
+reconnect_epochs = {"player_1": 0, "player_2": 0}
+saved_state = {}       # In-memory snapshot of preserved match state
+paused_prev_state = None
+last_turn_change_time = time.time()
 
 board = [["", "", ""], ["", "", ""], ["", "", ""]]
 game_state = "INIT"
@@ -48,6 +75,34 @@ def parse_args():
     return args
 
 
+def save_and_log_state_locked(event_name, detail):
+    """
+    Captures an in-memory snapshot of the current game state and writes
+    a structured log entry to stdout and server_state.log.
+    Must be called while holding game_lock.
+    """
+    global saved_state
+    saved_state = {
+        "timestamp": int(time.time()),
+        "event": event_name,
+        "room_id": ROOM_ID,
+        "game_state": game_state,
+        "paused_prev_state": paused_prev_state,
+        "active_player": active_player,
+        "player_go_first": player_go_first,
+        "player_shapes": dict(player_shapes),
+        "player_status": dict(player_status),
+        "scores": dict(points),
+        "board": copy.deepcopy(board),
+    }
+    logger.info(
+        "[%s] %s | Preserved State Snapshot: %s",
+        event_name,
+        detail,
+        json.dumps(saved_state),
+    )
+
+
 def get_overall_winner_text(scores_dict):
     """Determines the overall winner based on whoever has the most points."""
     p1 = scores_dict.get("player_1", 0)
@@ -75,6 +130,7 @@ def broadcast_json(payload):
             ConnectionAbortedError,
             BrokenPipeError,
             TimeoutError,
+            socket.timeout,
             OSError,
         ):
             pass
@@ -109,28 +165,48 @@ def send_state_update(message_text=None):
             ConnectionAbortedError,
             BrokenPipeError,
             TimeoutError,
+            socket.timeout,
             OSError,
         ):
             pass
 
 
-def recv_json_lines(player_id, sock):
+def send_state_resume_locked(message_text):
     """
-    Reads from TCP stream and manually extracts newline-delimited
-    (\\n or \\r\\n) JSON messages. Returns a list of parsed dicts, or
-    None on 0-byte EOF.
+    Sends STATE_RESUME to all connected clients with the preserved board,
+    scores, player shapes, and active turn. Must be called under game_lock.
     """
-    data = sock.recv(1024)
-    if not data:
-        return None  # TCP EOF (0 bytes)
+    for pid, sock in list(clients.items()):
+        is_turn = (game_state == "PLAYER_TURN") and (pid == active_player)
+        payload = {
+            "msg_type": "STATE_RESUME",
+            "assigned_player_id": pid,
+            "player_shape": player_shapes.get(pid, ""),
+            "board": board,
+            "active_player": active_player,
+            "turn": is_turn,
+            "scores": points,
+            "message": message_text,
+            "timestamp": int(time.time()),
+        }
+        try:
+            send_json(sock, payload)
+        except (
+            ConnectionResetError,
+            ConnectionAbortedError,
+            BrokenPipeError,
+            TimeoutError,
+            socket.timeout,
+            OSError,
+        ):
+            pass
 
-    client_buffers[player_id] += data.decode("utf-8")
+
+def parse_buffered_lines(recv_buf, sock):
+    """Extracts complete newline-delimited JSON messages from recv_buf."""
     messages = []
-
-    while "\n" in client_buffers[player_id]:
-        line, client_buffers[player_id] = (
-            client_buffers[player_id].split("\n", 1)
-        )
+    while "\n" in recv_buf:
+        line, recv_buf = recv_buf.split("\n", 1)
         line = line.rstrip("\r").strip()
         if line:
             try:
@@ -143,7 +219,7 @@ def recv_json_lines(player_id, sock):
                         "message": "ERROR: Malformed JSON packet.",
                     },
                 )
-    return messages
+    return messages, recv_buf
 
 
 def validate_player_id(player_id):
@@ -192,19 +268,87 @@ def reset_board():
     board = [["", "", ""], ["", "", ""], ["", "", ""]]
 
 
+def handle_reconnect_timeout(disconnected_pid, expected_epoch):
+    """
+    Fires after RECONNECT_GRACE_PERIOD (30s) if the disconnected player
+    did not rejoin. Concludes the match and awards an automatic win to
+    the remaining connected player.
+    """
+    global game_state
+    with game_lock:
+        if (
+            match_done_event.is_set()
+            or game_state == "CLEANUP"
+            or reconnect_epochs.get(disconnected_pid) != expected_epoch
+            or player_status.get(disconnected_pid) != "TEMPORARILY_DISCONNECTED"
+        ):
+            return
+
+        other_pid = (
+            "player_2" if disconnected_pid == "player_1" else "player_1"
+        )
+        other_sock = clients.get(other_pid)
+
+        game_state = "GAME_OVER"
+        if other_pid in points and other_sock is not None:
+            points[other_pid] += 1
+        overall_winner = get_overall_winner_text(points)
+
+        save_and_log_state_locked(
+            "RECONNECT_GRACE_EXPIRED",
+            f"{disconnected_pid} did not reconnect within "
+            f"{int(RECONNECT_GRACE_PERIOD)}s. {other_pid} wins automatically.",
+        )
+
+        if other_sock:
+            try:
+                send_json(
+                    other_sock,
+                    {
+                        "msg_type": "GAME_OVER",
+                        "final": True,
+                        "results": (
+                            f"{other_pid} Wins by Forfeit | {overall_winner}"
+                        ),
+                        "scores": points,
+                        "message": (
+                            f"{disconnected_pid} failed to reconnect within "
+                            f"{int(RECONNECT_GRACE_PERIOD)} seconds. "
+                            f"{other_pid} wins automatically! "
+                            f"Final Winner: {overall_winner}. "
+                            "Returning to lobby."
+                        ),
+                    },
+                )
+            except OSError:
+                pass
+
+        game_state = "CLEANUP"
+        cleanup_session_locked()
+
+
 def handle_disconnect(
     disconnected_pid,
     reason="abruptly disconnected",
     graceful_forfeit=False,
+    failed_sock=None,
+    allow_reconnect=True,
 ):
     """
     Handles sudden disconnections (EOF, ConnectionResetError,
     BrokenPipeError, TimeoutError) or graceful DISCONNECT messages across
-    all FSM phases, displaying the final winner before CLEANUP.
+    all FSM phases. Mid-game abrupt disconnects preserve state for 30s.
     """
-    global game_state
+    global game_state, paused_prev_state
     with game_lock:
         if game_state == "CLEANUP":
+            return
+
+        # Ignore stale disconnect events from an already-replaced socket
+        if (
+            failed_sock is not None
+            and clients.get(disconnected_pid) is not failed_sock
+        ):
             return
 
         other_pid = (
@@ -213,12 +357,35 @@ def handle_disconnect(
         other_sock = clients.get(other_pid)
         disc_sock = clients.get(disconnected_pid)
 
-        # 1. Disconnect during setup/shape assignment phase
+        # 1a. Disconnect while waiting in lobby -> simply free the slot
+        if game_state == "WAITING_FOR_PLAYERS":
+            logger.info(
+                "[DISCONNECT_LOBBY] %s disconnected while waiting in lobby "
+                "(%s). Freeing slot.",
+                disconnected_pid,
+                reason,
+            )
+            clients.pop(disconnected_pid, None)
+            client_buffers.pop(disconnected_pid, None)
+            player_status.pop(disconnected_pid, None)
+            if disc_sock:
+                try:
+                    disc_sock.close()
+                except OSError:
+                    pass
+            return
+
+        # 1b. Disconnect during setup/shape assignment phase
         if game_state in (
-            "WAITING_FOR_PLAYERS",
             "ASSIGN_ROLES",
             "GAME_START",
         ):
+            logger.info(
+                "[DISCONNECT_SETUP] %s disconnected during %s (%s).",
+                disconnected_pid,
+                game_state,
+                reason,
+            )
             game_state = "CLEANUP"
             if other_sock:
                 try:
@@ -235,12 +402,92 @@ def handle_disconnect(
                 except OSError:
                     pass
 
-        # 2. Disconnect or forfeit during active gameplay
-        elif game_state in ("PLAYER_TURN", "EVALUATE_MOVE"):
+        # 2. Abrupt disconnect mid-game -> Preserve State (30s Grace Window)
+        elif (
+            game_state in ("PLAYER_TURN", "EVALUATE_MOVE", "PAUSED_RECONNECT")
+            and not graceful_forfeit
+            and allow_reconnect
+        ):
+            clients.pop(disconnected_pid, None)
+            client_buffers[disconnected_pid] = ""
+            if disc_sock:
+                try:
+                    disc_sock.close()
+                except OSError:
+                    pass
+
+            if game_state != "PAUSED_RECONNECT":
+                paused_prev_state = "PLAYER_TURN"
+                game_state = "PAUSED_RECONNECT"
+
+            player_status[disconnected_pid] = "TEMPORARILY_DISCONNECTED"
+
+            # Cancel any previous timer for this player and start fresh 30s timer
+            old_timer = reconnect_timers.pop(disconnected_pid, None)
+            if old_timer:
+                old_timer.cancel()
+
+            reconnect_epochs[disconnected_pid] = (
+                reconnect_epochs.get(disconnected_pid, 0) + 1
+            )
+            epoch = reconnect_epochs[disconnected_pid]
+
+            save_and_log_state_locked(
+                "TEMPORARILY_DISCONNECTED",
+                f"{disconnected_pid} dropped ({reason}). Holding game state "
+                f"in memory for {int(RECONNECT_GRACE_PERIOD)}s grace period.",
+            )
+
+            if other_sock:
+                try:
+                    send_json(
+                        other_sock,
+                        {
+                            "msg_type": "STATE_UPDATE",
+                            "board": board,
+                            "active_player": active_player,
+                            "turn": False,
+                            "scores": points,
+                            "disconnected_player": disconnected_pid,
+                            "player_status": "TEMPORARILY_DISCONNECTED",
+                            "grace_period": int(RECONNECT_GRACE_PERIOD),
+                            "message": (
+                                f"{disconnected_pid} disconnected ({reason}). "
+                                f"Waiting for reconnect... They have "
+                                f"{int(RECONNECT_GRACE_PERIOD)} seconds to "
+                                "rejoin before you win automatically."
+                            ),
+                            "timestamp": int(time.time()),
+                        },
+                    )
+                except OSError:
+                    pass
+
+            timer = threading.Timer(
+                RECONNECT_GRACE_PERIOD,
+                handle_reconnect_timeout,
+                args=(disconnected_pid, epoch),
+            )
+            timer.daemon = True
+            reconnect_timers[disconnected_pid] = timer
+            timer.start()
+            return
+
+        # 3. Graceful forfeit or inactivity timeout during active gameplay
+        elif game_state in (
+            "PLAYER_TURN",
+            "EVALUATE_MOVE",
+            "PAUSED_RECONNECT",
+        ):
             game_state = "GAME_OVER"
             if other_pid in points:
                 points[other_pid] += 1
             overall_winner = get_overall_winner_text(points)
+            save_and_log_state_locked(
+                "FORFEIT_GAME_OVER",
+                f"{disconnected_pid} forfeited/timed out ({reason}). "
+                f"{other_pid} awarded win.",
+            )
             if other_sock:
                 try:
                     if graceful_forfeit:
@@ -274,7 +521,7 @@ def handle_disconnect(
                     pass
             game_state = "CLEANUP"
 
-        # 3. Disconnect during GAME_OVER (player declined rematch)
+        # 4. Disconnect during GAME_OVER (player declined rematch)
         elif game_state == "GAME_OVER":
             game_state = "CLEANUP"
             overall_winner = get_overall_winner_text(points)
@@ -304,10 +551,18 @@ def handle_disconnect(
 
 def cleanup_session_locked():
     """
-    Half-closes write side (TCP FIN) first so the remaining client can read
-    the final ERROR or GAME_OVER packet without receiving a TCP RST, then
-    closes all sockets.
+    Cancels pending reconnect timers, half-closes write side (TCP FIN) first
+    so the remaining client can read the final ERROR or GAME_OVER packet
+    without receiving a TCP RST, then closes all sockets.
     """
+    global paused_prev_state, saved_state
+
+    for timer in list(reconnect_timers.values()):
+        timer.cancel()
+    reconnect_timers.clear()
+    for pid in list(reconnect_epochs.keys()):
+        reconnect_epochs[pid] += 1
+
     sockets_to_close = list(clients.values())
     for sock in sockets_to_close:
         try:
@@ -327,15 +582,20 @@ def cleanup_session_locked():
     clients.clear()
     client_buffers.clear()
     player_shapes.clear()
+    player_status.clear()
     rematch_votes.clear()
+    saved_state = {}
+    paused_prev_state = None
     reset_board()
     match_done_event.set()
 
 
 def start_assignment_phase():
     """Transitions from WAITING_FOR_PLAYERS -> ASSIGN_ROLES -> GAME_START."""
-    global game_state, player_go_first, active_player
+    global game_state, player_go_first, active_player, last_turn_change_time
     with game_lock:
+        if len(clients) < 2 or match_done_event.is_set():
+            return
         game_state = "ASSIGN_ROLES"
         reset_board()
         player_shapes.clear()
@@ -349,8 +609,10 @@ def start_assignment_phase():
 
         active_player = player_go_first
         game_state = "GAME_START"
+        last_turn_change_time = time.time()
 
         for pid, sock in list(clients.items()):
+            player_status[pid] = "CONNECTED"
             if pid == player_go_first:
                 msg = (
                     f"{player_go_first} goes first. "
@@ -361,29 +623,31 @@ def start_assignment_phase():
                     f"{player_go_first} goes first and is selecting "
                     "their shape (X or O). Please wait..."
                 )
-            send_json(
-                sock,
-                {
-                    "msg_type": "GAME_START",
-                    "board": board,
-                    "player_go_first": player_go_first,
-                    "message": msg,
-                },
-            )
+            try:
+                send_json(
+                    sock,
+                    {
+                        "msg_type": "GAME_START",
+                        "board": board,
+                        "player_go_first": player_go_first,
+                        "message": msg,
+                    },
+                )
+            except OSError:
+                pass
 
 
-def process_message(player_id, msg):
+def process_message(player_id, msg, sock):
     """Processes a single deserialized JSON message according to the FSM."""
-    global game_state, active_player, last_loser
+    global game_state, active_player, last_loser, last_turn_change_time
 
     msg_type = msg.get("msg_type")
-    sock = clients.get(player_id)
-    if not sock:
-        return
 
     # 1. CONNECT message
     if msg_type == "CONNECT":
         with game_lock:
+            if clients.get(player_id) is not sock:
+                return
             host_label = msg.get("client_host", SERVER_HOSTNAME_LABEL)
             if len(clients) < 2:
                 wait_msg = (
@@ -411,12 +675,16 @@ def process_message(player_id, msg):
             player_id,
             reason="client sent DISCONNECT",
             graceful_forfeit=True,
+            failed_sock=sock,
+            allow_reconnect=False,
         )
         return
 
     # 3. ROLE selection during GAME_START
     if msg_type == "ROLE":
         with game_lock:
+            if clients.get(player_id) is not sock:
+                return
             if game_state != "GAME_START":
                 send_json(
                     sock,
@@ -474,6 +742,12 @@ def process_message(player_id, msg):
 
             game_state = "PLAYER_TURN"
             active_player = player_go_first
+            last_turn_change_time = time.time()
+
+            save_and_log_state_locked(
+                "ROLES_ASSIGNED",
+                f"{player_id}={chosen_shape}, {other_pid}={other_shape}",
+            )
 
             send_state_update(
                 f"Roles assigned: {player_id} is {chosen_shape}, "
@@ -485,6 +759,21 @@ def process_message(player_id, msg):
     # 4. PLAYER_TURN (or MOVE per sequence diagram)
     if msg_type in ("PLAYER_TURN", "MOVE"):
         with game_lock:
+            if clients.get(player_id) is not sock:
+                return
+            if game_state == "PAUSED_RECONNECT":
+                send_json(
+                    sock,
+                    {
+                        "msg_type": "ERROR",
+                        "message": (
+                            "Match is paused while waiting for disconnected "
+                            "opponent to reconnect."
+                        ),
+                    },
+                )
+                return
+
             if game_state != "PLAYER_TURN":
                 send_json(
                     sock,
@@ -541,8 +830,14 @@ def process_message(player_id, msg):
                     "player_2" if player_id == "player_1" else "player_1"
                 )
                 active_player = None
+                last_turn_change_time = time.time()
                 leader_text = get_overall_winner_text(points)
                 p_shape = player_shapes[player_id]
+                save_and_log_state_locked(
+                    "ROUND_WIN",
+                    f"{player_id} ({p_shape}) placed at ({row}, {col}) "
+                    "and won.",
+                )
                 send_state_update(
                     f"{player_id} ({p_shape}) placed at "
                     f"({row}, {col}) and won!"
@@ -568,7 +863,12 @@ def process_message(player_id, msg):
                 game_state = "GAME_OVER"
                 last_loser = None
                 active_player = None
+                last_turn_change_time = time.time()
                 leader_text = get_overall_winner_text(points)
+                save_and_log_state_locked(
+                    "ROUND_DRAW",
+                    f"Board full after {player_id} placed at ({row}, {col}).",
+                )
                 send_state_update("Board is full!")
                 broadcast_json(
                     {
@@ -591,14 +891,21 @@ def process_message(player_id, msg):
                 active_player = "player_1"
 
             game_state = "PLAYER_TURN"
-
-        send_state_update()
+            last_turn_change_time = time.time()
+            save_and_log_state_locked(
+                "MOVE_RECORDED",
+                f"{player_id} ({player_shapes[player_id]}) placed at "
+                f"({row}, {col}).",
+            )
+            send_state_update()
         return
 
     # 5. RESTART message (Rematch voting in GAME_OVER state)
     if msg_type == "RESTART":
         need_restart = False
         with game_lock:
+            if clients.get(player_id) is not sock:
+                return
             if game_state != "GAME_OVER":
                 overall_winner = get_overall_winner_text(points)
                 send_json(
@@ -649,37 +956,273 @@ def process_message(player_id, msg):
     )
 
 
-def handle_client(client_socket, client_address, player_id):
-    """Thread worker bound to a single connected player."""
-    client_socket.settimeout(TURN_TIMEOUT)
+def handle_reconnect_attempt(new_sock, new_addr):
+    """
+    Handles incoming TCP connections while a match is active. If a player is
+    TEMPORARILY_DISCONNECTED, matches their alias/ID (accepting player_1,
+    player_2, X, O, Player X, Player O, or automatically binding the missing
+    slot), cancels the 30s grace timer, sends STATE_RESUME to both players,
+    and resumes handle_client() on the new socket.
+    """
+    global game_state, paused_prev_state, last_turn_change_time
+
+    new_sock.settimeout(5.0)
+    raw_buf = ""
+    handshake_msg = None
+
     try:
-        while not match_done_event.is_set():
+        while "\n" not in raw_buf:
+            chunk = new_sock.recv(1024)
+            if not chunk:
+                new_sock.close()
+                return
+            raw_buf += chunk.decode("utf-8", errors="replace")
+
+        first_line, leftover_buf = raw_buf.split("\n", 1)
+        handshake_msg = json.loads(first_line.rstrip("\r").strip())
+    except (
+        OSError,
+        socket.timeout,
+        TimeoutError,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+    ):
+        try:
+            new_sock.close()
+        except OSError:
+            pass
+        return
+
+    matched_pid = None
+    with game_lock:
+        disconnected_pids = [
+            pid
+            for pid, status in player_status.items()
+            if status == "TEMPORARILY_DISCONNECTED"
+        ]
+
+        if (
+            match_done_event.is_set()
+            or game_state != "PAUSED_RECONNECT"
+            or not disconnected_pids
+        ):
             try:
-                messages = recv_json_lines(player_id, client_socket)
-            except TimeoutError:
-                # If waiting for second player in lobby, keep waiting
+                send_json(
+                    new_sock,
+                    {
+                        "msg_type": "ERROR",
+                        "message": (
+                            "Game room is currently full. Returning to lobby."
+                        ),
+                    },
+                )
+            except OSError:
+                pass
+            try:
+                new_sock.close()
+            except OSError:
+                pass
+            return
+
+        requested_id = (
+            handshake_msg.get("player_alias")
+            or handshake_msg.get("player_id")
+        )
+
+        if requested_id:
+            norm_req = str(requested_id).strip().lower()
+            for pid in disconnected_pids:
+                shape = player_shapes.get(pid, "").lower()
+                valid_aliases = {pid.lower()}
+                if shape:
+                    valid_aliases.update({shape, f"player {shape}"})
+                if norm_req in valid_aliases:
+                    matched_pid = pid
+                    break
+
+            if not matched_pid:
+                try:
+                    send_json(
+                        new_sock,
+                        {
+                            "msg_type": "ERROR",
+                            "message": (
+                                f"Alias '{requested_id}' does not match "
+                                f"disconnected player ({disconnected_pids}). "
+                                "Returning to lobby."
+                            ),
+                        },
+                    )
+                except OSError:
+                    pass
+                try:
+                    new_sock.close()
+                except OSError:
+                    pass
+                return
+        else:
+            # Automatically re-bind to the missing disconnected player slot
+            matched_pid = disconnected_pids[0]
+
+        # Cancel grace timer and invalidate stale timer callbacks
+        timer = reconnect_timers.pop(matched_pid, None)
+        if timer:
+            timer.cancel()
+        reconnect_epochs[matched_pid] = (
+            reconnect_epochs.get(matched_pid, 0) + 1
+        )
+
+        # Re-attach new socket to active session
+        clients[matched_pid] = new_sock
+        client_buffers[matched_pid] = ""
+        player_status[matched_pid] = "CONNECTED"
+
+        still_missing = [
+            pid
+            for pid, status in player_status.items()
+            if status == "TEMPORARILY_DISCONNECTED"
+        ]
+
+        if not still_missing:
+            game_state = paused_prev_state or "PLAYER_TURN"
+            paused_prev_state = None
+            last_turn_change_time = time.time()
+            save_and_log_state_locked(
+                "STATE_RESUMED",
+                f"{matched_pid} reconnected from {new_addr}. Grace timer "
+                "canceled; resuming match without state loss.",
+            )
+            send_state_resume_locked(
+                f"{matched_pid} reconnected! Match resumed without state loss. "
+                f"Active turn: {active_player}."
+            )
+        else:
+            save_and_log_state_locked(
+                "PARTIAL_RECONNECT",
+                f"{matched_pid} reconnected from {new_addr}; still waiting "
+                f"for {still_missing}.",
+            )
+            try:
+                send_json(
+                    new_sock,
+                    {
+                        "msg_type": "STATE_RESUME",
+                        "assigned_player_id": matched_pid,
+                        "player_shape": player_shapes.get(matched_pid, ""),
+                        "board": board,
+                        "active_player": active_player,
+                        "turn": False,
+                        "scores": points,
+                        "message": (
+                            f"Reconnected as {matched_pid}. Still waiting for "
+                            f"{still_missing[0]} to reconnect..."
+                        ),
+                        "timestamp": int(time.time()),
+                    },
+                )
+            except OSError:
+                pass
+
+    # Continue serving the reconnected player on this worker thread
+    handle_client(new_sock, new_addr, matched_pid, initial_buffer=leftover_buf)
+
+
+def handle_client(
+    client_socket,
+    client_address,
+    player_id,
+    initial_buffer="",
+):
+    """Thread worker bound to a single connected player."""
+    client_socket.settimeout(1.0)
+    recv_buf = initial_buffer
+
+    try:
+        # Process any messages that arrived right after reconnect handshake
+        if "\n" in recv_buf:
+            messages, recv_buf = parse_buffered_lines(recv_buf, client_socket)
+            for msg in messages:
+                process_message(player_id, msg, client_socket)
+                if match_done_event.is_set():
+                    return
+
+        while not match_done_event.is_set():
+            with game_lock:
+                if clients.get(player_id) is not client_socket:
+                    break
+
+            try:
+                data = client_socket.recv(1024)
+            except (socket.timeout, TimeoutError):
+                # Enforce TURN_TIMEOUT strictly against the active/pending player
+                timed_out = False
                 with game_lock:
-                    if game_state == "WAITING_FOR_PLAYERS":
+                    if (
+                        match_done_event.is_set()
+                        or clients.get(player_id) is not client_socket
+                    ):
+                        break
+                    if game_state in (
+                        "WAITING_FOR_PLAYERS",
+                        "PAUSED_RECONNECT",
+                        "ASSIGN_ROLES",
+                        "EVALUATE_MOVE",
+                        "CLEANUP",
+                    ):
                         continue
-                print(
-                    f"[SERVER] {player_id} timed out after {TURN_TIMEOUT}s."
+                    if (
+                        game_state == "PLAYER_TURN"
+                        and player_id != active_player
+                    ):
+                        continue
+                    if (
+                        game_state == "GAME_START"
+                        and player_id != player_go_first
+                    ):
+                        continue
+                    if (
+                        game_state == "GAME_OVER"
+                        and player_id in rematch_votes
+                    ):
+                        continue
+                    if time.time() - last_turn_change_time >= TURN_TIMEOUT:
+                        timed_out = True
+
+                if timed_out:
+                    logger.info(
+                        "[TIMEOUT] %s timed out after %ss of inactivity.",
+                        player_id,
+                        TURN_TIMEOUT,
+                    )
+                    handle_disconnect(
+                        player_id,
+                        reason="TimeoutError (30s inactivity)",
+                        failed_sock=client_socket,
+                        allow_reconnect=False,
+                    )
+                    break
+                continue
+
+            if not data:
+                # 0-byte TCP FIN / EOF detected
+                logger.info(
+                    "[EOF] 0-byte EOF received from %s (%s).",
+                    player_id,
+                    client_address,
                 )
                 handle_disconnect(
-                    player_id, reason="TimeoutError (30s inactivity)"
+                    player_id,
+                    reason="TCP EOF (0 bytes)",
+                    failed_sock=client_socket,
+                    allow_reconnect=True,
                 )
                 break
 
-            if messages is None:
-                # 0-byte TCP FIN / EOF detected
-                print(
-                    f"[SERVER] 0-byte EOF received from {player_id} "
-                    f"({client_address})."
-                )
-                handle_disconnect(player_id, reason="TCP EOF (0 bytes)")
-                break
+            recv_buf += data.decode("utf-8", errors="replace")
+            messages, recv_buf = parse_buffered_lines(recv_buf, client_socket)
 
             for msg in messages:
-                process_message(player_id, msg)
+                process_message(player_id, msg, client_socket)
                 if match_done_event.is_set():
                     break
 
@@ -687,19 +1230,24 @@ def handle_client(client_socket, client_address, player_id):
         ConnectionResetError,
         ConnectionAbortedError,
         BrokenPipeError,
-        TimeoutError,
     ) as exc:
-        print(
-            f"[SERVER] Abrupt connection error from {player_id}: "
-            f"{type(exc).__name__}"
+        logger.warning(
+            "[DISCONNECT_EXCEPTION] Abrupt connection error from %s: %s",
+            player_id,
+            type(exc).__name__,
         )
-        handle_disconnect(player_id, reason=type(exc).__name__)
+        handle_disconnect(
+            player_id,
+            reason=type(exc).__name__,
+            failed_sock=client_socket,
+            allow_reconnect=True,
+        )
     except OSError:
         pass
 
 
 def main():
-    """Initializes the TCP listener and runs the lobby accept loop."""
+    """Initializes the TCP listener and runs the lobby + reconnect loop."""
     global game_state, points, last_loser
 
     args = parse_args()
@@ -708,8 +1256,14 @@ def main():
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind((IP_ADDR, port))
-    s.listen(2)
-    print(f"[SERVER] Tic-Tac-Toe Server listening on {IP_ADDR}:{port}...")
+    s.listen(4)
+    s.settimeout(0.5)
+    logger.info(
+        "[SERVER] Tic-Tac-Toe Server listening on %s:%s (logging to %s)...",
+        IP_ADDR,
+        port,
+        LOG_FILE,
+    )
 
     try:
         while True:
@@ -720,31 +1274,37 @@ def main():
                 last_loser = None
                 match_done_event.clear()
 
-            print(
-                "\n[SERVER] State: WAITING_FOR_PLAYERS "
+            logger.info(
+                "[SERVER] State: WAITING_FOR_PLAYERS "
                 "(Waiting for 2 players to connect...)"
             )
 
-            # Run connection loop twice to connect both players
-            while True:
+            # Accept 2 players for the match (reset cleanly if P1 drops early)
+            while not match_done_event.is_set():
                 with game_lock:
                     if len(clients) >= 2:
                         break
+
+                try:
+                    client_socket, client_address = s.accept()
+                except (socket.timeout, TimeoutError):
+                    continue
+
+                with game_lock:
                     assigned_id = (
                         "player_1"
                         if "player_1" not in clients
                         else "player_2"
                     )
-
-                client_socket, client_address = s.accept()
-                print(
-                    f"[SERVER] Accepted connection from {client_address} "
-                    f"as {assigned_id}"
-                )
-
-                with game_lock:
                     clients[assigned_id] = client_socket
                     client_buffers[assigned_id] = ""
+                    player_status[assigned_id] = "CONNECTED"
+
+                logger.info(
+                    "[SERVER] Accepted connection from %s as %s",
+                    client_address,
+                    assigned_id,
+                )
 
                 thread = threading.Thread(
                     target=handle_client,
@@ -753,21 +1313,38 @@ def main():
                 )
                 thread.start()
 
+            if match_done_event.is_set():
+                continue
+
             # Allow initial CONNECT packets to finish before GAME_START
             time.sleep(0.2)
             with game_lock:
-                both_still_connected = len(clients) == 2
+                both_still_connected = (
+                    len(clients) == 2 and not match_done_event.is_set()
+                )
 
             if both_still_connected:
                 start_assignment_phase()
-                match_done_event.wait()
-                print(
+
+                # Keep accepting incoming connections mid-match for reconnects
+                while not match_done_event.is_set():
+                    try:
+                        new_sock, new_addr = s.accept()
+                    except (socket.timeout, TimeoutError):
+                        continue
+                    threading.Thread(
+                        target=handle_reconnect_attempt,
+                        args=(new_sock, new_addr),
+                        daemon=True,
+                    ).start()
+
+                logger.info(
                     "[SERVER] Match cleaned up. "
                     "Returning to WAITING_FOR_PLAYERS."
                 )
 
     except KeyboardInterrupt:
-        print("\n[SERVER] Shutting down server...")
+        logger.info("[SERVER] Shutting down server...")
     finally:
         with game_lock:
             cleanup_session_locked()
