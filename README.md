@@ -27,6 +27,7 @@ The application is deployed across a **1-Router, 3-Subnet** CML topology:
 * **Python:** Python 3.8+ (uses only the Python Standard Library: `argparse`, `copy`, `json`, `logging`, `random`, `select`, `socket`, `struct`, `sys`, `threading`, `time`).
 * **External Dependencies:** None (`pip` packages are not required; runs fully offline in CML).
 * **Network Environment:** Cisco Modeling Labs (CML) with `amp-R1` configured for inter-subnet routing, DHCP, and DNS, or a local loopback environment (`127.0.0.1`) for standalone testing.
+* **Note:** This can also work on a machine locally with three terminals opened up. By using localhost instead of the DNS address for -i, it will function as normal.
 
 ---
 
@@ -34,11 +35,22 @@ The application is deployed across a **1-Router, 3-Subnet** CML topology:
 
 ```text
 .
-├── server.py                      # Multi-threaded TCP game server with state preservation & logging
-├── client.py                      # Interactive CLI TCP game client with DNS & STATE_RESUME support
-├── server_state.log               # Auto-generated server-side log of game state & reconnect snapshots
-├── sprint_5_degraded_network.pcap # Wireshark capture under CML link conditioning (optional/demo)
-└── README.md                      # Project documentation and usage guide
+├── .gitignore
+├── README.md
+├── ai_prompt.md
+├── client.py
+├── dns_resolving.pcap
+├── sequence_diagram.md
+├── server.py                   
+├── sprint_0_sow.md
+├── sprint_1_fsm.md
+├── sprint_1_protocol.md
+├── sprint_2_concurrency.md
+├── sprint_4_dns_lookup.pcap
+├── sprint_4_network_report.pdf
+├── sprint_4_topology.yaml          
+├── sprint_5_degraded_network.pcap 
+└── sprint_5_report.pdf                      
 ```
 
 ---
