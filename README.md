@@ -1,3 +1,4 @@
+### **Note:** If the link to the video is unable to be copied from the pdf, the link will also be provided here: https://drive.google.com/file/d/1-1HRVnVERLe5ht4cTql-R1M-1_3TFsvF/view?usp=sharing
 # Networked Tic-Tac-Toe (TCP + Stateful Reconnection)
 
 A multi-subnet, TCP-based Tic-Tac-Toe client-server application built for Cisco Modeling Labs (CML). The project demonstrates end-to-end Layer 3 routing, multi-pool DHCP, local DNS resolution, newline-delimited JSON application framing, and **stateful disconnect/reconnect recovery** with a 30-second grace timer and server-side state logging.
